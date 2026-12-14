@@ -1,0 +1,20 @@
+[package]
+name = "zapmouse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zapmouse"
+path = "src/main.rs"
+
+[dependencies]
+zapmouse-protocol.workspace = true
+zapmouse-core.workspace = true
+zapmouse-input-win32.workspace = true
+zapmouse-net.workspace = true
+zapmouse-clipboard.workspace = true
+zapmouse-transfer.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

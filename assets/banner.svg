@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="ZapMouse — Native Windows-to-Windows KVM in Rust">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F141D"/>
+      <stop offset="55%" stop-color="#141B27"/>
+      <stop offset="100%" stop-color="#0D171C"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="24%" cy="50%" r="36%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="82%" cy="48%" r="32%">
+      <stop offset="0%" stop-color="#0EA5E9" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="55%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="screenGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1E2636"/>
+      <stop offset="100%" stop-color="#161C28"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#FFFFFF" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Base rounded card -->
+  <rect x="0" y="0" width="1200" height="320" rx="22" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1200" height="320" rx="22" fill="url(#grid)"/>
+  <rect x="0" y="0" width="1200" height="320" rx="22" fill="url(#glowLeft)"/>
+  <rect x="0" y="0" width="1200" height="320" rx="22" fill="url(#glowRight)"/>
+  <rect x="1" y="1" width="1198" height="318" rx="21" fill="none" stroke="#2A3548" stroke-width="1.5"/>
+
+  <!-- Left brand mark + typography -->
+  <g transform="translate(68, 72)">
+    <!-- Badge emblem -->
+    <rect x="0" y="0" width="66" height="66" rx="18" fill="#102925" stroke="url(#accentGrad)" stroke-width="2"/>
+    <path d="M 37 14 L 20 36 L 32 36 L 28 52 L 46 30 L 34 30 Z" fill="url(#accentGrad)"/>
+
+    <!-- Wordmark -->
+    <text x="86" y="45" fill="#F8FAFC" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="48" font-weight="700" letter-spacing="-1">ZapMouse</text>
+
+    <!-- Subtitle -->
+    <text x="2" y="102" fill="#CBD5E1" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="400">KVM software nativo Windows-to-Windows scritto in Rust</text>
+    <text x="2" y="130" fill="#94A3B8" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="400">Ultra-stabile · Bassissima latenza · Singolo eseguibile portable con Fluent Tray</text>
+
+    <!-- Feature pills -->
+    <g transform="translate(0, 154)" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Roboto, sans-serif" font-size="12.5" font-weight="600">
+      <rect x="0" y="0" width="136" height="30" rx="15" fill="#132A26" stroke="#10B981" stroke-opacity="0.5"/>
+      <circle cx="16" cy="15" r="4" fill="#10B981"/>
+      <text x="28" y="19.5" fill="#6EE7B7">1000Hz+ Raw Input</text>
+
+      <rect x="148" y="0" width="122" height="30" rx="15" fill="#142636" stroke="#38BDF8" stroke-opacity="0.45"/>
+      <circle cx="164" cy="15" r="4" fill="#38BDF8"/>
+      <text x="176" y="19.5" fill="#7DD3FC">QUIC + mTLS</text>
+
+      <rect x="282" y="0" width="144" height="30" rx="15" fill="#1E2534" stroke="#475569"/>
+      <text x="298" y="19.5" fill="#E2E8F0">Appunti &amp; Drag&amp;Drop</text>
+
+      <rect x="438" y="0" width="108" height="30" rx="15" fill="#1E2534" stroke="#475569"/>
+      <text x="454" y="19.5" fill="#E2E8F0">100% Win32</text>
+    </g>
+  </g>
+
+  <!-- Right visual illustration: Dual Windows monitors linked by a QUIC beam -->
+  <g transform="translate(740, 58)">
+    <!-- Monitor A (Host) -->
+    <rect x="0" y="24" width="176" height="114" rx="12" fill="url(#screenGrad)" stroke="#334155" stroke-width="2"/>
+    <rect x="10" y="34" width="156" height="84" rx="6" fill="#0F172A"/>
+    <!-- Window bars on PC A -->
+    <rect x="20" y="46" width="76" height="8" rx="4" fill="#1E293B"/>
+    <rect x="20" y="62" width="112" height="6" rx="3" fill="#1E293B"/>
+    <rect x="20" y="75" width="90" height="6" rx="3" fill="#1E293B"/>
+    <!-- Stand A -->
+    <rect x="76" y="138" width="24" height="16" rx="2" fill="#334155"/>
+    <rect x="54" y="152" width="68" height="6" rx="3" fill="#475569"/>
+    <text x="88" y="180" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, sans-serif" font-size="13" font-weight="600">PC A · Host</text>
+
+    <!-- Monitor B (Client) -->
+    <rect x="220" y="24" width="176" height="114" rx="12" fill="url(#screenGrad)" stroke="#10B981" stroke-opacity="0.7" stroke-width="2"/>
+    <rect x="230" y="34" width="156" height="84" rx="6" fill="#0F172A"/>
+    <!-- File drop card on PC B -->
+    <rect x="252" y="48" width="112" height="54" rx="8" fill="#112926" stroke="#10B981" stroke-opacity="0.6" stroke-dasharray="4 3"/>
+    <text x="308" y="72" text-anchor="middle" fill="#6EE7B7" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="600">Desktop · Appunti</text>
+    <text x="308" y="89" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, sans-serif" font-size="10.5">0.5 ms LAN</text>
+    <!-- Stand B -->
+    <rect x="296" y="138" width="24" height="16" rx="2" fill="#334155"/>
+    <rect x="274" y="152" width="68" height="6" rx="3" fill="#475569"/>
+    <text x="308" y="180" text-anchor="middle" fill="#6EE7B7" font-family="Segoe UI, sans-serif" font-size="13" font-weight="600">PC B · Client</text>
+
+    <!-- QUIC Bidirectional Beam -->
+    <path d="M 148 80 Q 198 52 248 80" fill="none" stroke="url(#accentGrad)" stroke-width="3.5" stroke-linecap="round"/>
+    <path d="M 148 92 Q 198 118 248 92" fill="none" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="2" stroke-dasharray="5 5" stroke-linecap="round"/>
+
+    <!-- Cursor icon gliding across border -->
+    <g transform="translate(190, 56)">
+      <path d="M 0 0 L 0 24 L 6.5 18.5 L 11 27 L 14.5 25 L 10 16.5 L 18 16 Z" fill="#F8FAFC" stroke="#0F172A" stroke-width="1.5" stroke-linejoin="round"/>
+    </g>
+  </g>
+</svg>

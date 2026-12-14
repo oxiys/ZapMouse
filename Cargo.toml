@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/protocol",
+    "crates/core",
+    "crates/input-win32",
+    "crates/net",
+    "crates/clipboard",
+    "crates/transfer",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+zapmouse-protocol = { path = "crates/protocol" }
+zapmouse-core = { path = "crates/core" }
+zapmouse-input-win32 = { path = "crates/input-win32" }
+zapmouse-net = { path = "crates/net" }
+zapmouse-clipboard = { path = "crates/clipboard" }
+zapmouse-transfer = { path = "crates/transfer" }
+
+serde = { version = "1.0", features = ["derive"] }
+postcard = { version = "1.2", features = ["use-std"] }
+tokio = { version = "1.45", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal", "fs", "io-util"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+png = "0.18"
+crossbeam-channel = "0.5"
+socket2 = "0.6"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.9"
+toml = "1.0"
+dirs = "7.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "local-time"] }
+windows = "0.101"
+windows-core = "0.101"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

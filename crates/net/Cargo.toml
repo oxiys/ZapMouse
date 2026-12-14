@@ -1,0 +1,19 @@
+[package]
+name = "zapmouse-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zapmouse-protocol.workspace = true
+zapmouse-transfer.workspace = true
+serde.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+socket2.workspace = true
+sha2.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
