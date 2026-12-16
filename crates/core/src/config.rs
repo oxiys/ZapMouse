@@ -54,7 +54,8 @@ pub struct WatchdogSettings {
     /// Active session ping interval in milliseconds.
     #[serde(default = "default_heartbeat_interval_ms")]
     pub heartbeat_interval_ms: u64,
-    /// Maximum tolerated silence during Sending/Receiving before failsafe release (>150ms requirement).
+    /// Maximum tolerated silence during Sending/Receiving before failsafe release.
+    /// Defaults to 750 ms so Wi-Fi background scans (~150-300 ms) on laptops never trigger false kicks.
     #[serde(default = "default_heartbeat_timeout_ms")]
     pub heartbeat_timeout_ms: u64,
     /// Idle keepalive ping interval in milliseconds while Local.
@@ -118,6 +119,9 @@ pub struct ProductivitySettings {
     /// Automatically lock cursor onto this PC while a fullscreen game or exclusive fullscreen app is active.
     #[serde(default = "default_true")]
     pub auto_lock_fullscreen: bool,
+    /// Mouse pointer speed multiplier when controlling remote PCs (1.0 = calibrated to host speed).
+    #[serde(default = "default_mouse_sensitivity")]
+    pub mouse_sensitivity: f32,
 }
 
 impl Default for ProductivitySettings {
@@ -129,6 +133,7 @@ impl Default for ProductivitySettings {
             edge_drag_drop: true,
             drop_directory: None,
             auto_lock_fullscreen: true,
+            mouse_sensitivity: default_mouse_sensitivity(),
         }
     }
 }
@@ -173,6 +178,8 @@ impl PeerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub config_version: u32,
     pub node_id: String,
     pub node_name: String,
     #[serde(default = "default_quic_port")]
@@ -228,6 +235,7 @@ impl AppConfig {
             .unwrap_or_else(|_| "Windows-PC".to_string());
 
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             node_id,
             node_name,
             listen_port: DEFAULT_QUIC_PORT,
@@ -244,7 +252,18 @@ impl AppConfig {
     pub fn load_or_create(path: &Path) -> Result<Self, ConfigError> {
         if path.exists() {
             let content = fs::read_to_string(path)?;
-            let cfg: Self = toml::from_str(&content)?;
+            let mut cfg: Self = toml::from_str(&content)?;
+            // Auto-migrate v0/v1 configs whose 150ms watchdog caused false kicks on Wi-Fi laptops.
+            if cfg.config_version < CURRENT_CONFIG_VERSION {
+                if cfg.watchdog.heartbeat_timeout_ms <= 200 {
+                    cfg.watchdog.heartbeat_timeout_ms = default_heartbeat_timeout_ms();
+                }
+                if cfg.edge.inward_nudge_px < 8 {
+                    cfg.edge.inward_nudge_px = default_inward_nudge_px();
+                }
+                cfg.config_version = CURRENT_CONFIG_VERSION;
+                let _ = cfg.save(path);
+            }
             return Ok(cfg);
         }
         let cfg = Self::new_default();
@@ -305,6 +324,17 @@ impl AppConfig {
         }
     }
 
+    pub fn set_peer_last_addr(&mut self, peer_id: PeerId, addr: String) -> bool {
+        let id_str = peer_id.to_string();
+        if let Some(peer) = self.peers.iter_mut().find(|p| p.id == id_str) {
+            if peer.static_addr.as_deref() != Some(addr.as_str()) {
+                peer.static_addr = Some(addr);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn set_peer_mac(&mut self, peer_id: PeerId, mac: String) -> bool {
         let id_str = peer_id.to_string();
         if let Some(peer) = self.peers.iter_mut().find(|p| p.id == id_str) {
@@ -337,6 +367,8 @@ impl AppConfig {
     }
 }
 
+const CURRENT_CONFIG_VERSION: u32 = 2;
+
 const fn default_quic_port() -> u16 {
     DEFAULT_QUIC_PORT
 }
@@ -354,11 +386,11 @@ const fn default_corner_deadzone_px() -> u32 {
 }
 
 const fn default_switch_debounce_ms() -> u64 {
-    80
+    120
 }
 
 const fn default_inward_nudge_px() -> i32 {
-    3
+    8
 }
 
 const fn default_heartbeat_interval_ms() -> u64 {
@@ -366,11 +398,15 @@ const fn default_heartbeat_interval_ms() -> u64 {
 }
 
 const fn default_heartbeat_timeout_ms() -> u64 {
-    150
+    750
 }
 
 const fn default_idle_heartbeat_ms() -> u64 {
     1000
+}
+
+const fn default_mouse_sensitivity() -> f32 {
+    1.0
 }
 
 const fn default_true() -> bool {
@@ -399,4 +435,35 @@ fn default_gaming_lock_hotkey() -> String {
 
 const fn default_max_clipboard_file_mb() -> u64 {
     512
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_config_auto_migrates_wifi_watchdog_and_inward_nudge() {
+        let path = std::env::temp_dir().join(format!(
+            "zapmouse_migrate_test_{}.toml",
+            std::process::id()
+        ));
+        let v1_toml = r#"
+node_id = "0123456789abcdef0123456789abcdef"
+node_name = "LUIGIFISSO"
+
+[edge]
+inward_nudge_px = 3
+
+[watchdog]
+heartbeat_timeout_ms = 150
+"#;
+        fs::write(&path, v1_toml).expect("write v1 config");
+        let loaded = AppConfig::load_or_create(&path).expect("migrate v1 config");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(loaded.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(loaded.watchdog.heartbeat_timeout_ms, 750);
+        assert_eq!(loaded.edge.inward_nudge_px, 8);
+        assert!((loaded.productivity.mouse_sensitivity - 1.0).abs() < 1e-6);
+    }
 }

@@ -1763,6 +1763,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "windows",
  "zapmouse-protocol",
  "zapmouse-transfer",
 ]

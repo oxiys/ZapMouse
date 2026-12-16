@@ -163,12 +163,19 @@ impl TrayController {
     }
 
     pub fn update(&mut self, snapshot: TrayStatusSnapshot) {
+        let icon_changed = self.snapshot.visual != snapshot.visual;
+        let tip_changed = self.snapshot.tooltip != snapshot.tooltip;
         self.snapshot = snapshot.clone();
         if let Some(popup) = self.popup.as_mut() {
             popup.update_snapshot(snapshot);
         }
         if !self.added {
             self.add_icon();
+            return;
+        }
+        // Skip synchronous Shell_NotifyIconW IPC to explorer.exe unless the icon or tooltip actually
+        // changed, keeping the Win32 hook/WM_INPUT thread completely stutter-free!
+        if !icon_changed && !tip_changed {
             return;
         }
         let mut nid = self.base_nid();

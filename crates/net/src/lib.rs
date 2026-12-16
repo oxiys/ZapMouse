@@ -6,7 +6,7 @@ pub mod wol;
 
 pub use discovery::DiscoveredPeer;
 pub use manager::{
-    FastDatagramTx, NetCommand, NetError, NetEvent, NetworkConfig, NetworkHandle,
+    FastDatagramTx, NetCommand, NetError, NetEvent, NetworkConfig, NetworkHandle, PeerLiveness,
     generate_pairing_pin, start_network,
 };
 pub use tls::{ActivePairing, NodeIdentity, TlsError, TrustStore};

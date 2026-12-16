@@ -3,8 +3,8 @@ use crate::pressed::{PressedInputTracker, PressedKey};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use zapmouse_protocol::{
-    ControlMessage, DatagramPacket, Edge, KeyFlags, MouseButton, PeerId, ReleaseReason,
-    ScreenTopology, WheelAxis,
+    ControlMessage, DatagramPacket, Edge, KeyFlags, MonitorRect, MouseButton, PeerId,
+    ReleaseReason, ScreenTopology, WheelAxis,
 };
 
 /// Atomic mirror of the active KVM mode shared between the Win32 low-level hook thread
@@ -33,6 +33,7 @@ pub enum KvmState {
     Sending {
         peer: PeerId,
         edge: Edge,
+        exit_monitor: Option<MonitorRect>,
         session_epoch: u16,
         entered_at: Instant,
         last_peer_activity: Instant,
@@ -71,6 +72,12 @@ pub enum KvmAction {
     InjectMouseDelta {
         dx: i32,
         dy: i32,
+    },
+    /// Smooth absolute virtual desktop cursor positioning via
+    /// `SendInput(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)`.
+    MoveCursorAbsolute {
+        x: i32,
+        y: i32,
     },
     InjectMouseButton {
         button: MouseButton,
@@ -121,6 +128,7 @@ pub struct KvmStateMachine {
     drag_cushion_active: bool,
     cursor_parked: bool,
     last_local_cursor: (i32, i32),
+    remote_cursor: (f64, f64),
     last_transition_at: Option<Instant>,
     edge_pressure: Option<EdgePressure>,
     next_session_epoch: u16,
@@ -149,6 +157,7 @@ impl KvmStateMachine {
             drag_cushion_active: false,
             cursor_parked: false,
             last_local_cursor: center,
+            remote_cursor: (center.0 as f64, center.1 as f64),
             last_transition_at: None,
             edge_pressure: None,
             next_session_epoch: 1,
@@ -240,7 +249,10 @@ impl KvmStateMachine {
         if !self.connected_peers.contains(&peer) {
             return Vec::new();
         }
-        self.enter_sending(peer, edge, normalized_pos, now)
+        let exit_mon = self
+            .topology
+            .monitor_at_or_nearest(self.last_local_cursor.0, self.last_local_cursor.1);
+        self.enter_sending(peer, edge, exit_mon, normalized_pos, now)
     }
 
     pub fn peer_for_edge(&self, edge: Edge) -> Option<PeerId> {
@@ -357,7 +369,8 @@ impl KvmStateMachine {
                 {
                     if self.accumulate_edge_pressure(edge, overshoot, now) {
                         let norm = self.topology.normalize_along_edge(edge, cursor_x, cursor_y);
-                        return self.enter_sending(peer, edge, norm, now);
+                        let exit_mon = self.topology.monitor_at_or_nearest(cursor_x, cursor_y);
+                        return self.enter_sending(peer, edge, exit_mon, norm, now);
                     }
                 } else {
                     self.edge_pressure = None;
@@ -445,12 +458,15 @@ impl KvmStateMachine {
             return Vec::new();
         }
         let edge = self.peer_to_edge.get(&peer).copied().unwrap_or(Edge::Right);
+        let exit_mon = self
+            .topology
+            .monitor_at_or_nearest(self.last_local_cursor.0, self.last_local_cursor.1);
         match self.state {
-            KvmState::Local => self.enter_sending(peer, edge, 0.5, now),
+            KvmState::Local => self.enter_sending(peer, edge, exit_mon, 0.5, now),
             KvmState::Sending { peer: current, .. } if current == peer => Vec::new(),
             KvmState::Sending { .. } => {
                 let mut actions = self.leave_sending_to_local(ReleaseReason::Manual, None, now);
-                actions.extend(self.enter_sending(peer, edge, 0.5, now));
+                actions.extend(self.enter_sending(peer, edge, exit_mon, 0.5, now));
                 actions
             }
             KvmState::Receiving { .. } => Vec::new(),
@@ -575,18 +591,138 @@ impl KvmStateMachine {
             entered_at: now,
             last_sender_activity: now,
         };
+        self.remote_cursor = (x as f64 + 0.5, y as f64 + 0.5);
         self.cursor_parked = false;
         self.last_transition_at = Some(now);
         self.edge_pressure = None;
 
-        actions.push(KvmAction::SetAtomicMode(InputMode::Receiving));
         actions.push(KvmAction::UnparkLocalCursor { x, y });
+        actions.push(KvmAction::SetAtomicMode(InputMode::Receiving));
         actions.push(KvmAction::SendControl {
             peer,
             msg: ControlMessage::EnterAck { session_epoch },
         });
         actions.push(KvmAction::NotifyStatusChanged);
         actions
+    }
+
+    pub fn sync_remote_cursor_if_drifted(&mut self, actual_x: i32, actual_y: i32) {
+        if matches!(self.state, KvmState::Receiving { .. }) {
+            let cur_x = self.remote_cursor.0.floor() as i32;
+            let cur_y = self.remote_cursor.1.floor() as i32;
+            if (cur_x - actual_x).abs() > 24 || (cur_y - actual_y).abs() > 24 {
+                self.remote_cursor = (actual_x as f64 + 0.5, actual_y as f64 + 0.5);
+            }
+        }
+    }
+
+    pub fn on_remote_mouse_delta_smooth(
+        &mut self,
+        peer: PeerId,
+        session_epoch: u16,
+        dx: i32,
+        dy: i32,
+        scale: f64,
+        now: Instant,
+    ) -> Vec<KvmAction> {
+        let (entry_edge, entered_at) = match &mut self.state {
+            KvmState::Receiving {
+                peer: active_peer,
+                entry_edge,
+                session_epoch: active_epoch,
+                entered_at,
+                last_sender_activity,
+            } if *active_peer == peer && *active_epoch == session_epoch => {
+                *last_sender_activity = now;
+                (*entry_edge, *entered_at)
+            }
+            _ => return Vec::new(),
+        };
+
+        if dx == 0 && dy == 0 {
+            return Vec::new();
+        }
+
+        let sdx = dx as f64 * scale;
+        let sdy = dy as f64 * scale;
+        let cur_x = self.remote_cursor.0.floor() as i32;
+        let cur_y = self.remote_cursor.1.floor() as i32;
+        let next_x = self.remote_cursor.0 + sdx;
+        let next_y = self.remote_cursor.1 + sdy;
+
+        let debounce = Duration::from_millis(self.edge_settings.switch_debounce_ms);
+        if now.saturating_duration_since(entered_at) >= debounce {
+            if let Some(overshoot) =
+                self.compute_edge_overshoot_f64(entry_edge, cur_x, cur_y, next_x, next_y, sdx, sdy)
+            {
+                if !self.is_in_corner_deadzone(entry_edge, cur_x, cur_y)
+                    && self.accumulate_edge_pressure(entry_edge, overshoot, now)
+                {
+                    let norm = self
+                        .topology
+                        .normalize_along_edge(entry_edge, cur_x, cur_y);
+                    return self.leave_receiving_and_park(
+                        peer,
+                        session_epoch,
+                        entry_edge,
+                        norm,
+                        true,
+                        now,
+                    );
+                }
+            } else {
+                self.edge_pressure = None;
+            }
+        }
+
+        self.remote_cursor = self.topology.clamp_to_monitors(next_x, next_y);
+        let new_x = self.remote_cursor.0.floor() as i32;
+        let new_y = self.remote_cursor.1.floor() as i32;
+        if new_x == cur_x && new_y == cur_y {
+            return Vec::new();
+        }
+        vec![KvmAction::MoveCursorAbsolute { x: new_x, y: new_y }]
+    }
+
+    fn compute_edge_overshoot_f64(
+        &self,
+        edge: Edge,
+        cur_x: i32,
+        cur_y: i32,
+        next_x: f64,
+        next_y: f64,
+        sdx: f64,
+        sdy: f64,
+    ) -> Option<u32> {
+        let m = self.topology.monitor_at_or_nearest(cur_x, cur_y)?;
+        let (overshoot, border_x, border_y) = match edge {
+            Edge::Left if sdx < 0.0 && next_x < m.left as f64 => (
+                (m.left as f64 - next_x).ceil().max(1.0) as u32,
+                m.left,
+                cur_y,
+            ),
+            Edge::Right if sdx > 0.0 && next_x >= m.right as f64 => (
+                (next_x - m.right as f64 + 1.0).floor().max(1.0) as u32,
+                m.right - 1,
+                cur_y,
+            ),
+            Edge::Top if sdy < 0.0 && next_y < m.top as f64 => (
+                (m.top as f64 - next_y).ceil().max(1.0) as u32,
+                cur_x,
+                m.top,
+            ),
+            Edge::Bottom if sdy > 0.0 && next_y >= m.bottom as f64 => (
+                (next_y - m.bottom as f64 + 1.0).floor().max(1.0) as u32,
+                cur_x,
+                m.bottom - 1,
+            ),
+            _ => return None,
+        };
+        if self.topology.is_outer_edge_at(edge, border_x, border_y) {
+            Some(overshoot)
+        } else {
+            None
+        }
     }
 
     pub fn on_remote_mouse_delta(
@@ -728,6 +864,7 @@ impl KvmStateMachine {
             KvmState::Sending {
                 peer: active_peer,
                 edge: sent_edge,
+                exit_monitor,
                 session_epoch: active_epoch,
                 ..
             } if active_peer == peer && active_epoch == session_epoch => {
@@ -743,16 +880,17 @@ impl KvmStateMachine {
                     .copied()
                     .unwrap_or(sent_edge);
                 let _ = exit_edge;
-                let (x, y) = self.topology.map_entry_position(
+                let (x, y) = self.topology.map_entry_position_on(
                     return_edge,
                     normalized_pos,
                     self.edge_settings.inward_nudge_px,
+                    exit_monitor,
                 );
                 self.last_local_cursor = (x, y);
 
                 vec![
-                    KvmAction::SetAtomicMode(InputMode::Local),
                     KvmAction::UnparkLocalCursor { x, y },
+                    KvmAction::SetAtomicMode(InputMode::Local),
                     KvmAction::NotifyStatusChanged,
                 ]
             }
@@ -843,17 +981,21 @@ impl KvmStateMachine {
         self.connected_peers.remove(&peer);
         match self.state {
             KvmState::Sending {
-                peer: active_peer, ..
+                peer: active_peer,
+                edge,
+                exit_monitor,
+                ..
             } if active_peer == peer => {
                 self.sent_tracker.clear();
                 self.state = KvmState::Local;
                 self.cursor_parked = false;
                 self.last_transition_at = Some(now);
                 self.edge_pressure = None;
-                let (x, y) = self.last_local_cursor;
+                let (x, y) = self.safe_inward_restore_pos(edge, exit_monitor, None);
+                self.last_local_cursor = (x, y);
                 vec![
-                    KvmAction::SetAtomicMode(InputMode::Local),
                     KvmAction::UnparkLocalCursor { x, y },
+                    KvmAction::SetAtomicMode(InputMode::Local),
                     KvmAction::NotifyStatusChanged,
                 ]
             }
@@ -888,6 +1030,7 @@ impl KvmStateMachine {
         &mut self,
         peer: PeerId,
         edge: Edge,
+        exit_monitor: Option<MonitorRect>,
         normalized_pos: f32,
         now: Instant,
     ) -> Vec<KvmAction> {
@@ -898,6 +1041,7 @@ impl KvmStateMachine {
         self.state = KvmState::Sending {
             peer,
             edge,
+            exit_monitor,
             session_epoch,
             entered_at: now,
             last_peer_activity: now,
@@ -925,6 +1069,21 @@ impl KvmStateMachine {
         ]
     }
 
+    fn safe_inward_restore_pos(
+        &self,
+        edge: Edge,
+        exit_monitor: Option<MonitorRect>,
+        return_norm: Option<f32>,
+    ) -> (i32, i32) {
+        let safe_inset = self.edge_settings.inward_nudge_px.max(16);
+        let norm = return_norm.unwrap_or_else(|| {
+            self.topology
+                .normalize_along_edge(edge, self.last_local_cursor.0, self.last_local_cursor.1)
+        });
+        self.topology
+            .map_entry_position_on(edge, norm, safe_inset, exit_monitor)
+    }
+
     fn leave_sending_to_local(
         &mut self,
         reason: ReleaseReason,
@@ -934,6 +1093,7 @@ impl KvmStateMachine {
         let KvmState::Sending {
             peer,
             edge,
+            exit_monitor,
             session_epoch,
             ..
         } = self.state
@@ -947,16 +1107,12 @@ impl KvmStateMachine {
         self.last_transition_at = Some(now);
         self.edge_pressure = None;
 
-        let (x, y) = if let Some(norm) = return_norm {
-            self.topology
-                .map_entry_position(edge, norm, self.edge_settings.inward_nudge_px)
-        } else {
-            self.last_local_cursor
-        };
+        let (x, y) = self.safe_inward_restore_pos(edge, exit_monitor, return_norm);
+        self.last_local_cursor = (x, y);
 
         vec![
-            KvmAction::SetAtomicMode(InputMode::Local),
             KvmAction::UnparkLocalCursor { x, y },
+            KvmAction::SetAtomicMode(InputMode::Local),
             KvmAction::SendControl {
                 peer,
                 msg: ControlMessage::ReleaseAll {
@@ -1389,5 +1545,143 @@ mod tests {
                 }
             } if *p == peer(2)
         )));
+    }
+
+    #[test]
+    fn stacked_dual_monitor_returns_to_same_exit_monitor() {
+        let topo = ScreenTopology {
+            virtual_left: 0,
+            virtual_top: -1080,
+            virtual_right: 1920,
+            virtual_bottom: 1080,
+            monitors: vec![
+                MonitorRect {
+                    left: 0,
+                    top: -1080,
+                    right: 1920,
+                    bottom: 0,
+                    dpi_x: 96,
+                    dpi_y: 96,
+                    is_primary: false,
+                },
+                MonitorRect {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                    dpi_x: 96,
+                    dpi_y: 96,
+                    is_primary: true,
+                },
+            ],
+        };
+        let mut sm = KvmStateMachine::new(topo, EdgeSettings::default(), WatchdogSettings::default());
+        let t0 = Instant::now();
+        sm.bind_peer_edge(peer(2), Edge::Left);
+        sm.set_peer_connected(peer(2), true, t0);
+
+        // Exit from the BOTTOM primary monitor (y = 540) to the Left.
+        let _ = sm.on_local_mouse_move(0, 540, -25, 0, t0);
+        assert_eq!(sm.state().input_mode(), InputMode::Sending);
+
+        // Returning from peer must land back on the BOTTOM monitor (y ~ 540, NOT top monitor -540)
+        // and nudged safely inward (x >= 8).
+        let ret = sm.on_remote_leave(peer(2), 1, Edge::Right, 0.5, t0 + Duration::from_millis(200));
+        let unpark = ret.iter().find_map(|a| match a {
+            KvmAction::UnparkLocalCursor { x, y } => Some((*x, *y)),
+            _ => None,
+        });
+        let (rx, ry) = unpark.expect("must unpark cursor on return");
+        assert!(rx >= 8, "return x should be nudged inward, got {rx}");
+        assert!((ry - 540).abs() <= 2, "must return to bottom monitor y~540, got {ry}");
+    }
+
+    #[test]
+    fn smooth_subpixel_remote_cursor_preserves_fractional_motion() {
+        let mut sm = make_machine();
+        let t0 = Instant::now();
+        sm.on_remote_enter(peer(2), 5, Edge::Left, 0.5, t0);
+
+        // Starts at center of pixel x=3 (3.5). Two +0.4px steps reach 4.3 (pixel 4);
+        // third +0.4px reaches 4.7 (still pixel 4 -> no-op); fourth reaches 5.1 (pixel 5).
+        let a1 = sm.on_remote_mouse_delta_smooth(peer(2), 5, 1, 0, 0.4, t0 + Duration::from_millis(5));
+        let a2 = sm.on_remote_mouse_delta_smooth(peer(2), 5, 1, 0, 0.4, t0 + Duration::from_millis(10));
+        let a3 = sm.on_remote_mouse_delta_smooth(peer(2), 5, 1, 0, 0.4, t0 + Duration::from_millis(15));
+        let a4 = sm.on_remote_mouse_delta_smooth(peer(2), 5, 1, 0, 0.4, t0 + Duration::from_millis(20));
+        assert!(a1.is_empty(), "3.5 + 0.4 = 3.9 stays in pixel 3");
+        assert!(matches!(a2.as_slice(), [KvmAction::MoveCursorAbsolute { x: 4, .. }]));
+        assert!(a3.is_empty(), "4.3 + 0.4 = 4.7 stays in pixel 4");
+        assert!(matches!(a4.as_slice(), [KvmAction::MoveCursorAbsolute { x: 5, .. }]));
+    }
+
+    #[test]
+    fn smooth_remote_cursor_crosses_stacked_monitor_seam_subpixel() {
+        let topo = ScreenTopology {
+            virtual_left: 0,
+            virtual_top: -1080,
+            virtual_right: 1920,
+            virtual_bottom: 1080,
+            monitors: vec![
+                MonitorRect { left: 0, top: -1080, right: 1920, bottom: 0, dpi_x: 96, dpi_y: 96, is_primary: false },
+                MonitorRect { left: 0, top: 0, right: 1920, bottom: 1080, dpi_x: 96, dpi_y: 96, is_primary: true },
+            ],
+        };
+        let mut sm = KvmStateMachine::new(topo, EdgeSettings::default(), WatchdogSettings::default());
+        let t0 = Instant::now();
+        // Enter near top of primary monitor (y = 0) and crawl upward at 0.4 px per tick.
+        sm.on_remote_enter(peer(2), 1, Edge::Left, 0.0, t0);
+        let mut crossed_into_top_monitor = false;
+        for step in 1..=10 {
+            let actions = sm.on_remote_mouse_delta_smooth(
+                peer(2),
+                1,
+                0,
+                -1,
+                0.4,
+                t0 + Duration::from_millis(step * 4),
+            );
+            if actions.iter().any(|a| matches!(a, KvmAction::MoveCursorAbsolute { y, .. } if *y < 0)) {
+                crossed_into_top_monitor = true;
+                break;
+            }
+        }
+        assert!(crossed_into_top_monitor, "sub-pixel move must cross seamlessly into top monitor (y < 0)");
+    }
+
+    #[test]
+    fn unpark_always_precedes_local_mode_unlock() {
+        let assert_order = |actions: &[KvmAction], label: &str| {
+            let unpark_idx = actions
+                .iter()
+                .position(|a| matches!(a, KvmAction::UnparkLocalCursor { .. }))
+                .unwrap_or_else(|| panic!("{label}: missing UnparkLocalCursor"));
+            let unlock_idx = actions
+                .iter()
+                .position(|a| matches!(a, KvmAction::SetAtomicMode(InputMode::Local)))
+                .unwrap_or_else(|| panic!("{label}: missing SetAtomicMode(Local)"));
+            assert!(
+                unpark_idx < unlock_idx,
+                "{label}: UnparkLocalCursor ({unpark_idx}) must run before SetAtomicMode(Local) ({unlock_idx})"
+            );
+        };
+
+        let t0 = Instant::now();
+        // 1) Normal Leave return
+        let mut sm = make_machine();
+        sm.bind_peer_edge(peer(2), Edge::Left);
+        sm.set_peer_connected(peer(2), true, t0);
+        let _ = sm.on_local_mouse_move(0, 540, -25, 0, t0);
+        let ret = sm.on_remote_leave(peer(2), 1, Edge::Right, 0.5, t0 + Duration::from_millis(200));
+        assert_order(&ret, "on_remote_leave");
+
+        // 2) Emergency failsafe
+        let _ = sm.on_local_mouse_move(0, 540, -25, 0, t0 + Duration::from_millis(400));
+        let fail = sm.on_emergency_failsafe(t0 + Duration::from_millis(500));
+        assert_order(&fail, "on_emergency_failsafe");
+
+        // 3) Peer disconnected
+        let _ = sm.on_local_mouse_move(0, 540, -25, 0, t0 + Duration::from_millis(700));
+        let disc = sm.on_peer_disconnected(peer(2), t0 + Duration::from_millis(800));
+        assert_order(&disc, "on_peer_disconnected");
     }
 }

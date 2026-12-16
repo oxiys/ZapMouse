@@ -344,16 +344,26 @@ impl ScreenTopology {
         ((coord - start) as f32 / span).clamp(0.0, 1.0)
     }
 
-    /// Maps a normalized `[0.0, 1.0]` position onto an entry coordinate along `entry_edge`,
+    /// Maps a normalized `[0.0, 1.0]` position onto an entry coordinate along `entry_edge` of a
+    /// specific monitor rectangle (or the outermost monitor when `preferred_monitor` is `None`),
     /// nudged inward by `inward_px` pixels so returning never re-triggers the border immediately.
-    pub fn map_entry_position(&self, entry_edge: Edge, normalized_pos: f32, inward_px: i32) -> (i32, i32) {
+    pub fn map_entry_position_on(
+        &self,
+        entry_edge: Edge,
+        normalized_pos: f32,
+        inward_px: i32,
+        preferred_monitor: Option<MonitorRect>,
+    ) -> (i32, i32) {
         let norm = normalized_pos.clamp(0.0, 1.0);
-        let target_monitor = match entry_edge {
-            Edge::Left => self.monitors.iter().min_by_key(|m| m.left),
-            Edge::Right => self.monitors.iter().max_by_key(|m| m.right),
-            Edge::Top => self.monitors.iter().min_by_key(|m| m.top),
-            Edge::Bottom => self.monitors.iter().max_by_key(|m| m.bottom),
-        };
+        let target_monitor = preferred_monitor.or_else(|| {
+            match entry_edge {
+                Edge::Left => self.monitors.iter().min_by_key(|m| (m.left, !m.is_primary)),
+                Edge::Right => self.monitors.iter().max_by_key(|m| (m.right, m.is_primary)),
+                Edge::Top => self.monitors.iter().min_by_key(|m| (m.top, !m.is_primary)),
+                Edge::Bottom => self.monitors.iter().max_by_key(|m| (m.bottom, m.is_primary)),
+            }
+            .copied()
+        });
 
         let (left, top, right, bottom) = if let Some(m) = target_monitor {
             (m.left, m.top, m.right, m.bottom)
@@ -389,6 +399,63 @@ impl ScreenTopology {
                 (x.clamp(left, right.saturating_sub(1)), y)
             }
         }
+    }
+
+    pub fn map_entry_position(&self, entry_edge: Edge, normalized_pos: f32, inward_px: i32) -> (i32, i32) {
+        self.map_entry_position_on(entry_edge, normalized_pos, inward_px, None)
+    }
+
+    /// Converts a virtual desktop pixel coordinate `(px, py)` into the `[0..=65535]` normalized
+    /// coordinate space expected by Win32 `SendInput(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)`.
+    pub fn pixel_to_virtual_absolute(&self, px: i32, py: i32) -> (i32, i32) {
+        let max_x = self.virtual_right.saturating_sub(1);
+        let max_y = self.virtual_bottom.saturating_sub(1);
+        let cx = px.clamp(self.virtual_left, max_x);
+        let cy = py.clamp(self.virtual_top, max_y);
+        let vw = (self.virtual_right - self.virtual_left).max(2) as f64;
+        let vh = (self.virtual_bottom - self.virtual_top).max(2) as f64;
+
+        let ax = if cx <= self.virtual_left {
+            0
+        } else if cx >= max_x {
+            65535
+        } else {
+            (((cx - self.virtual_left) as f64 + 0.5) * 65536.0 / vw)
+                .floor()
+                .clamp(0.0, 65535.0) as i32
+        };
+        let ay = if cy <= self.virtual_top {
+            0
+        } else if cy >= max_y {
+            65535
+        } else {
+            (((cy - self.virtual_top) as f64 + 0.5) * 65536.0 / vh)
+                .floor()
+                .clamp(0.0, 65535.0) as i32
+        };
+        (ax, ay)
+    }
+
+    /// Clamps continuous pixel coordinates `(x, y)` onto the valid union of local monitor rects
+    /// `[m.left, m.right) x [m.top, m.bottom)`, allowing seamless sub-pixel crossings across internal
+    /// multi-monitor seams while preventing drift into L-shaped dead zones.
+    pub fn clamp_to_monitors(&self, x: f64, y: f64) -> (f64, f64) {
+        let fx = x.floor() as i32;
+        let fy = y.floor() as i32;
+        if self.monitors.iter().any(|m| m.contains(fx, fy)) {
+            return (x, y);
+        }
+        const EPS: f64 = 1e-4;
+        if let Some(m) = self.monitor_at_or_nearest(fx, fy) {
+            return (
+                x.clamp(m.left as f64, m.right as f64 - EPS),
+                y.clamp(m.top as f64, m.bottom as f64 - EPS),
+            );
+        }
+        (
+            x.clamp(self.virtual_left as f64, self.virtual_right as f64 - EPS),
+            y.clamp(self.virtual_top as f64, self.virtual_bottom as f64 - EPS),
+        )
     }
 }
 
@@ -857,5 +924,23 @@ mod tests {
         let (x, y) = topo_1440.map_entry_position(Edge::Left, norm, 2);
         assert_eq!(x, 2);
         assert!((y - 720).abs() <= 1);
+    }
+
+    #[test]
+    fn virtual_absolute_mapping_handles_negative_stacked_bounds() {
+        let topo = ScreenTopology {
+            virtual_left: 0,
+            virtual_top: -1080,
+            virtual_right: 1920,
+            virtual_bottom: 1080,
+            monitors: vec![
+                MonitorRect { left: 0, top: -1080, right: 1920, bottom: 0, dpi_x: 96, dpi_y: 96, is_primary: false },
+                MonitorRect { left: 0, top: 0, right: 1920, bottom: 1080, dpi_x: 96, dpi_y: 96, is_primary: true },
+            ],
+        };
+        assert_eq!(topo.pixel_to_virtual_absolute(0, -1080), (0, 0));
+        assert_eq!(topo.pixel_to_virtual_absolute(1919, 1079), (65535, 65535));
+        let (_, mid_y) = topo.pixel_to_virtual_absolute(960, 0);
+        assert!((mid_y - 32783).abs() <= 20, "seam y=0 maps to vertical midpoint, got {mid_y}");
     }
 }

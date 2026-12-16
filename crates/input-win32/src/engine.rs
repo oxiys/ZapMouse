@@ -20,8 +20,9 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 use thiserror::Error;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -70,8 +71,9 @@ pub enum Win32Error {
 #[derive(Debug, Clone)]
 pub enum Win32Event {
     RawMouseDelta {
-        cursor_x: i32,
-        cursor_y: i32,
+        /// `Some((x, y))` when captured in `Local` mode; `None` when captured in `Sending` mode
+        /// (prevents stale in-flight Sending deltas from spoofing `(0, 0)` on return to `Local`).
+        cursor: Option<(i32, i32)>,
         dx: i32,
         dy: i32,
     },
@@ -144,17 +146,102 @@ pub enum Win32Command {
     Shutdown,
 }
 
+/// Lock-free guard shared between the coordinator and `WH_MOUSE_LL`.
+/// Prevents Windows' kernel Raw Input Thread (RIT) from committing a stale in-flight
+/// `WM_MOUSEMOVE` pre-computed from the bottom-right park corner right as control returns to `Local`.
+pub(crate) struct UnparkGuard {
+    epoch: Instant,
+    park_x: AtomicI32,
+    park_y: AtomicI32,
+    target_x: AtomicI32,
+    target_y: AtomicI32,
+    until_ms: AtomicU64,
+}
+
+impl UnparkGuard {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            park_x: AtomicI32::new(0),
+            park_y: AtomicI32::new(0),
+            target_x: AtomicI32::new(0),
+            target_y: AtomicI32::new(0),
+            until_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        (self.epoch.elapsed().as_millis() as u64).saturating_add(1)
+    }
+
+    fn arm(&self, park: (i32, i32), target: (i32, i32), window_ms: u64) {
+        let dist = (target.0 - park.0).abs().max((target.1 - park.1).abs());
+        if dist <= 256 {
+            self.disarm();
+            return;
+        }
+        self.park_x.store(park.0, Ordering::Relaxed);
+        self.park_y.store(park.1, Ordering::Relaxed);
+        self.target_x.store(target.0, Ordering::Relaxed);
+        self.target_y.store(target.1, Ordering::Relaxed);
+        let until = self.now_ms().saturating_add(window_ms);
+        self.until_ms.store(until, Ordering::Release);
+    }
+
+    fn disarm(&self) {
+        self.until_ms.store(0, Ordering::Release);
+    }
+
+    /// Returns `Some((target_x, target_y))` when `pt` is a stale RIT event still near the park
+    /// corner within the grace window, so `WH_MOUSE_LL` swallows it and re-asserts `(target_x, target_y)`.
+    fn check_stale_park_move(&self, pt_x: i32, pt_y: i32) -> Option<(i32, i32)> {
+        let until = self.until_ms.load(Ordering::Acquire);
+        if until == 0 {
+            return None;
+        }
+        if self.now_ms() > until {
+            self.disarm();
+            return None;
+        }
+        let px = self.park_x.load(Ordering::Relaxed);
+        let py = self.park_y.load(Ordering::Relaxed);
+        let tx = self.target_x.load(Ordering::Relaxed);
+        let ty = self.target_y.load(Ordering::Relaxed);
+
+        let dist_park = (pt_x - px).abs().max((pt_y - py).abs());
+        let dist_target = (pt_x - tx).abs().max((pt_y - ty).abs());
+        if dist_park <= 220 && dist_park < dist_target {
+            Some((tx, ty))
+        } else {
+            self.disarm();
+            None
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Win32CommandSender {
     tx: Sender<Win32Command>,
     hwnd_raw: isize,
     mode_atomic: Arc<AtomicU8>,
     last_applied_clip_seq: Arc<AtomicU32>,
+    unpark_guard: Arc<UnparkGuard>,
 }
 
 impl Win32CommandSender {
     pub fn set_mode_immediate(&self, mode: InputMode) {
+        if mode != InputMode::Local {
+            self.unpark_guard.disarm();
+        }
         self.mode_atomic.store(mode as u8, Ordering::Release);
+    }
+
+    pub fn arm_unpark_guard(&self, park: (i32, i32), target: (i32, i32)) {
+        self.unpark_guard.arm(park, target, 120);
+    }
+
+    pub fn disarm_unpark_guard(&self) {
+        self.unpark_guard.disarm();
     }
 
     pub fn mark_applied_clipboard_seq(&self, seq: u32) {
@@ -206,12 +293,14 @@ impl Win32Engine {
     ) -> Result<Self, Win32Error> {
         let mode_atomic = Arc::new(AtomicU8::new(InputMode::Local as u8));
         let last_applied_clip_seq = Arc::new(AtomicU32::new(0));
+        let unpark_guard = Arc::new(UnparkGuard::new());
         let (cmd_tx, cmd_rx) = bounded::<Win32Command>(4096);
         let (ready_tx, ready_rx) = bounded::<Result<(isize, ScreenTopology), String>>(1);
         let callback: EventCallback = Arc::new(on_event);
 
         let thread_mode = Arc::clone(&mode_atomic);
         let thread_clip_seq = Arc::clone(&last_applied_clip_seq);
+        let thread_unpark_guard = Arc::clone(&unpark_guard);
         let join_handle = thread::Builder::new()
             .name("zapmouse-win32-input".to_string())
             .spawn(move || {
@@ -220,6 +309,7 @@ impl Win32Engine {
                     initial_tray,
                     thread_mode,
                     thread_clip_seq,
+                    thread_unpark_guard,
                     callback,
                     cmd_rx,
                     ready_tx,
@@ -238,6 +328,7 @@ impl Win32Engine {
                 hwnd_raw,
                 mode_atomic,
                 last_applied_clip_seq,
+                unpark_guard,
             },
             initial_topology,
             join_handle: Some(join_handle),
@@ -278,6 +369,7 @@ struct Win32SharedHandles {
     hwnd: HWND,
     mode_atomic: Arc<AtomicU8>,
     last_applied_clip_seq: Arc<AtomicU32>,
+    unpark_guard: Arc<UnparkGuard>,
     lmb_drag_active: AtomicBool,
     on_event: EventCallback,
     cmd_rx: Receiver<Win32Command>,
@@ -337,6 +429,7 @@ fn run_win32_thread(
     initial_tray: TrayStatusSnapshot,
     mode_atomic: Arc<AtomicU8>,
     last_applied_clip_seq: Arc<AtomicU32>,
+    unpark_guard: Arc<UnparkGuard>,
     on_event: EventCallback,
     cmd_rx: Receiver<Win32Command>,
     ready_tx: Sender<Result<(isize, ScreenTopology), String>>,
@@ -402,6 +495,7 @@ fn run_win32_thread(
             hwnd,
             mode_atomic: Arc::clone(&mode_atomic),
             last_applied_clip_seq,
+            unpark_guard,
             lmb_drag_active: AtomicBool::new(false),
             on_event,
             cmd_rx,
@@ -606,6 +700,12 @@ unsafe extern "system" fn low_level_mouse_proc(
                         TLS_LMB_DOWN_POS.set(Some((info.pt.x, info.pt.y)));
                     }
                     WM_MOUSEMOVE => {
+                        if let Some((tx, ty)) =
+                            shared.unpark_guard.check_stale_park_move(info.pt.x, info.pt.y)
+                        {
+                            set_cursor_pos(tx, ty);
+                            return true;
+                        }
                         if !shared.lmb_drag_active.load(Ordering::Relaxed) {
                             if let Some((dx0, dy0)) = TLS_LMB_DOWN_POS.get() {
                                 if (info.pt.x - dx0).abs() + (info.pt.y - dy0).abs() >= 10 {
@@ -643,8 +743,19 @@ unsafe extern "system" fn low_level_mouse_proc(
             return false;
         }
 
-        // In Sending mode: capture buttons & wheel here, let WM_INPUT supply pure hardware deltas,
-        // and block 100% of mouse events from reaching local Windows!
+        // In Sending mode: clear any residual local drag state, capture buttons & wheel here,
+        // let WM_INPUT supply pure hardware deltas, and block 100% of mouse events from local Windows!
+        if shared.lmb_drag_active.swap(false, Ordering::AcqRel) {
+            TLS_LMB_DOWN_POS.set(None);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(shared.hwnd),
+                    WM_APP_SYNC_DROP_STRIP,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
         match msg {
             WM_LBUTTONDOWN => {
                 (shared.on_event)(Win32Event::LocalMouseButton {
@@ -1066,8 +1177,7 @@ fn handle_raw_input(lparam: LPARAM) {
     match mode {
         Some(InputMode::Sending) => {
             emit_event(Win32Event::RawMouseDelta {
-                cursor_x: 0,
-                cursor_y: 0,
+                cursor: None,
                 dx,
                 dy,
             });
@@ -1075,8 +1185,7 @@ fn handle_raw_input(lparam: LPARAM) {
         Some(InputMode::Local) => {
             let (cursor_x, cursor_y) = get_cursor_pos();
             emit_event(Win32Event::RawMouseDelta {
-                cursor_x,
-                cursor_y,
+                cursor: Some((cursor_x, cursor_y)),
                 dx,
                 dy,
             });
@@ -1195,4 +1304,30 @@ fn drain_commands() {
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UnparkGuard;
+
+    #[test]
+    fn unpark_guard_swallows_stale_bottom_right_rit_packet_and_disarms_once_synced() {
+        let guard = UnparkGuard::new();
+        guard.arm((1919, 1079), (8, 540), 120);
+
+        // Stale in-flight RIT move computed from the bottom-right park corner is caught.
+        assert_eq!(guard.check_stale_park_move(1919, 1079), Some((8, 540)));
+        assert_eq!(guard.check_stale_park_move(1905, 1070), Some((8, 540)));
+
+        // Once RIT syncs to the left-edge target, guard passes through and disarms itself.
+        assert_eq!(guard.check_stale_park_move(18, 542), None);
+        assert_eq!(guard.check_stale_park_move(1919, 1079), None);
+    }
+
+    #[test]
+    fn unpark_guard_does_not_arm_when_target_is_already_near_park_corner() {
+        let guard = UnparkGuard::new();
+        guard.arm((1919, 1079), (1911, 1000), 120);
+        assert_eq!(guard.check_stale_park_move(1919, 1079), None);
+    }
 }

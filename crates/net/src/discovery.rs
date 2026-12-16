@@ -1,11 +1,13 @@
 use crate::tls::TrustStore;
 use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, warn};
+use windows::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRROW_XP, MIB_IPADDRTABLE};
 use zapmouse_protocol::{
     CertFingerprint, DISCOVERY_MAGIC, DiscoveryBeacon, PROTOCOL_VERSION, PeerId,
 };
@@ -117,7 +119,7 @@ async fn run_discovery_loop(
 async fn send_beacon(
     cfg: &DiscoveryConfig,
     socket: &UdpSocket,
-    target: SocketAddrV4,
+    global_broadcast: SocketAddrV4,
 ) {
     let beacon = DiscoveryBeacon {
         magic: DISCOVERY_MAGIC,
@@ -128,7 +130,51 @@ async fn send_beacon(
         cert_fp_prefix: cfg.cert_fp.prefix8(),
         pairing_open: cfg.trust.is_host_pairing_open(),
     };
-    if let Ok(bytes) = beacon.encode() {
+    let Ok(bytes) = beacon.encode() else {
+        return;
+    };
+
+    // Send both to directed subnet broadcasts of EVERY active IPv4 NIC (fixes PCs with
+    // VMware/Docker/WSL virtual adapters that hijack 255.255.255.255) AND global broadcast.
+    let mut targets: HashSet<Ipv4Addr> = HashSet::new();
+    targets.insert(*global_broadcast.ip());
+    for bcast in enumerate_subnet_broadcasts() {
+        targets.insert(bcast);
+    }
+
+    for ip in targets {
+        let target = SocketAddrV4::new(ip, cfg.discovery_port);
         let _ = socket.send_to(&bytes, target).await;
     }
+}
+
+fn enumerate_subnet_broadcasts() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut size: u32 = 0;
+        let _ = GetIpAddrTable(None, &mut size, false);
+        if size < std::mem::size_of::<MIB_IPADDRTABLE>() as u32 {
+            return out;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let table_ptr = buf.as_mut_ptr() as *mut MIB_IPADDRTABLE;
+        if GetIpAddrTable(Some(table_ptr), &mut size, false) != 0 {
+            return out;
+        }
+        let count = (*table_ptr).dwNumEntries as usize;
+        let rows_ptr = std::ptr::addr_of!((*table_ptr).table) as *const MIB_IPADDRROW_XP;
+        let rows = std::slice::from_raw_parts(rows_ptr, count);
+        for row in rows {
+            let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
+            let mask = Ipv4Addr::from(row.dwMask.to_ne_bytes());
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+                continue;
+            }
+            let bcast = Ipv4Addr::from(u32::from(ip) | !u32::from(mask));
+            if !bcast.is_unspecified() && !bcast.is_loopback() {
+                out.push(bcast);
+            }
+        }
+    }
+    out
 }

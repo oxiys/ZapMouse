@@ -19,9 +19,11 @@ use zapmouse_clipboard::{
 use zapmouse_core::{AppConfig, KvmAction, KvmState, KvmStateMachine};
 use zapmouse_input_win32::{
     TrayMenuAction, TrayStatusSnapshot, TrayVisualState, Win32Command, Win32CommandSender,
-    Win32Engine, Win32Event, enable_per_monitor_dpi_v2, inject_key, inject_mouse_button,
-    inject_mouse_delta, inject_mouse_wheel, is_autostart_enabled, is_fullscreen_or_gaming_active,
-    release_inputs, resolve_peer_mac_arp, set_autostart, set_cursor_pos,
+    Win32Engine, Win32Event, enable_per_monitor_dpi_v2, inject_key, inject_mouse_absolute_virtual,
+    inject_mouse_button, inject_mouse_delta, inject_mouse_wheel, is_autostart_enabled,
+    is_cursor_hidden_for_relative_mode, is_fullscreen_or_gaming_active,
+    query_windows_mouse_speed_factor, release_inputs, resolve_peer_mac_arp, set_autostart,
+    set_cursor_pos_verified,
 };
 use zapmouse_net::{
     FastDatagramTx, NetCommand, NetEvent, NetworkConfig, NodeIdentity, TrustStore,
@@ -349,13 +351,16 @@ async fn run_coordinator(
         });
     }
 
-    let mut watchdog_tick = tokio::time::interval(Duration::from_millis(25));
+    let mut watchdog_tick = tokio::time::interval(Duration::from_millis(50));
     watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut mouse_flush_tick = tokio::time::interval(Duration::from_millis(3));
+    mouse_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut fullscreen_tick = tokio::time::interval(Duration::from_millis(500));
     fullscreen_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut tray_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut tray_tick = tokio::time::interval(Duration::from_secs(2));
     tray_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     sync_edge_drop_zone(&win32_cmds, &config, &sm, &peer_order);
@@ -370,34 +375,42 @@ async fn run_coordinator(
     );
 
     let fast_dgram = net.fast_datagram.clone();
+    let liveness = net.liveness.clone();
     let mut deferred_win32: Option<Win32Event> = None;
+    let mut deferred_net: Option<NetEvent> = None;
     let mut remote_lmb_down = false;
     let mut remote_drag_travel: i32 = 0;
     let mut remote_strip_shown = false;
 
-    loop {
-        // Process any non-mouse event peeked during inline RawMouseDelta coalescing first.
-        let next_event = if let Some(ev) = deferred_win32.take() {
-            Some(ev)
-        } else {
-            None
-        };
+    // Sender adaptive Wi-Fi-friendly micro-pacing state (0 ms on first move, <=333 Hz steady cap,
+    // instant flush before every click/wheel/key so clicks never miss a pixel).
+    let mut pending_send_dx: i32 = 0;
+    let mut pending_send_dy: i32 = 0;
+    let mut last_send_at = Instant::now() - Duration::from_secs(1);
+    let mut last_remote_move_at = Instant::now() - Duration::from_secs(1);
+    let mut remote_relative_fallback = false;
+    let base_mouse_speed = query_windows_mouse_speed_factor();
 
+    loop {
         enum LoopTick {
             Win32(Win32Event),
             Async(InternalAsyncEvent),
             Net(NetEvent),
+            MouseFlush,
             Watchdog,
             Fullscreen,
             Tray,
             Exit,
         }
 
-        let tick = if let Some(ev) = next_event {
+        let tick = if let Some(ev) = deferred_win32.take() {
             LoopTick::Win32(ev)
+        } else if let Some(ev) = deferred_net.take() {
+            LoopTick::Net(ev)
         } else {
+            // Fair select (NO `biased;`): prevents 1000Hz local mouse input from ever starving
+            // incoming QUIC PeerRtt / Leave / ControlMessage events!
             tokio::select! {
-                biased;
                 maybe_ev = win32_rx.recv() => match maybe_ev {
                     Some(ev) => LoopTick::Win32(ev),
                     None => LoopTick::Exit,
@@ -410,6 +423,7 @@ async fn run_coordinator(
                     Some(ev) => LoopTick::Async(ev),
                     None => LoopTick::Exit,
                 },
+                _ = mouse_flush_tick.tick(), if pending_send_dx != 0 || pending_send_dy != 0 => LoopTick::MouseFlush,
                 _ = watchdog_tick.tick() => LoopTick::Watchdog,
                 _ = fullscreen_tick.tick() => LoopTick::Fullscreen,
                 _ = tray_tick.tick() => LoopTick::Tray,
@@ -418,12 +432,25 @@ async fn run_coordinator(
 
         match tick {
             LoopTick::Exit => break,
+            LoopTick::MouseFlush => {
+                if matches!(sm.state(), KvmState::Sending { .. }) {
+                    if pending_send_dx != 0 || pending_send_dy != 0 {
+                        let dx = std::mem::take(&mut pending_send_dx);
+                        let dy = std::mem::take(&mut pending_send_dy);
+                        let now = Instant::now();
+                        last_send_at = now;
+                        let actions = sm.on_local_mouse_move(0, 0, dx, dy, now);
+                        execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
+                    }
+                } else {
+                    pending_send_dx = 0;
+                    pending_send_dy = 0;
+                }
+            }
             LoopTick::Win32(ev) => {
                 let now = Instant::now();
                 match ev {
-                    Win32Event::RawMouseDelta { mut cursor_x, mut cursor_y, mut dx, mut dy } => {
-                        // Zero-delay inline coalescing: if multiple 1000Hz-8000Hz raw deltas are
-                        // already sitting in the channel right now, sum them into one crisp packet.
+                    Win32Event::RawMouseDelta { cursor, mut dx, mut dy } => {
                         if matches!(sm.state(), KvmState::Sending { .. }) {
                             while let Ok(next) = win32_rx.try_recv() {
                                 match next {
@@ -437,55 +464,100 @@ async fn run_coordinator(
                                     }
                                 }
                             }
+                            pending_send_dx = pending_send_dx.saturating_add(dx);
+                            pending_send_dy = pending_send_dy.saturating_add(dy);
+                            // Send immediately if >= 3 ms since previous datagram (0 ms first-move
+                            // latency, max ~333 Hz on Wi-Fi so AP aggregation never chokes!).
+                            if now.saturating_duration_since(last_send_at) >= Duration::from_millis(3) {
+                                let send_dx = std::mem::take(&mut pending_send_dx);
+                                let send_dy = std::mem::take(&mut pending_send_dy);
+                                last_send_at = now;
+                                let actions = sm.on_local_mouse_move(0, 0, send_dx, send_dy, now);
+                                if execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram) {
+                                    push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
+                                }
+                            }
                         } else {
+                            pending_send_dx = 0;
+                            pending_send_dy = 0;
+                            // Ignore stale in-flight RawMouseDelta captured while still in Sending mode.
+                            let Some((mut cursor_x, mut cursor_y)) = cursor else {
+                                continue;
+                            };
                             while let Ok(next) = win32_rx.try_recv() {
                                 match next {
-                                    Win32Event::RawMouseDelta { cursor_x: nx, cursor_y: ny, dx: ndx, dy: ndy } => {
+                                    Win32Event::RawMouseDelta { cursor: Some((nx, ny)), dx: ndx, dy: ndy } => {
                                         cursor_x = nx;
                                         cursor_y = ny;
                                         dx = dx.saturating_add(ndx);
                                         dy = dy.saturating_add(ndy);
                                     }
+                                    Win32Event::RawMouseDelta { cursor: None, .. } => {}
                                     other => {
                                         deferred_win32 = Some(other);
                                         break;
                                     }
                                 }
                             }
-                        }
-                        let actions = sm.on_local_mouse_move(cursor_x, cursor_y, dx, dy, now);
-                        if execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram) {
-                            push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
+                            let actions = sm.on_local_mouse_move(cursor_x, cursor_y, dx, dy, now);
+                            if execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram) {
+                                push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
+                            }
                         }
                     }
                     Win32Event::LocalMouseButton { button, pressed } => {
+                        // Flush pending delta right before clicks so clicks land on the exact pixel.
+                        if matches!(sm.state(), KvmState::Sending { .. }) && (pending_send_dx != 0 || pending_send_dy != 0) {
+                            let sdx = std::mem::take(&mut pending_send_dx);
+                            let sdy = std::mem::take(&mut pending_send_dy);
+                            last_send_at = now;
+                            let flush_a = sm.on_local_mouse_move(0, 0, sdx, sdy, now);
+                            execute_actions(flush_a, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
+                        } else {
+                            pending_send_dx = 0;
+                            pending_send_dy = 0;
+                        }
                         let actions = sm.on_local_mouse_button(button, pressed);
-                        execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram);
+                        execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
                     }
                     Win32Event::LocalMouseWheel { axis, delta } => {
+                        if matches!(sm.state(), KvmState::Sending { .. }) && (pending_send_dx != 0 || pending_send_dy != 0) {
+                            let sdx = std::mem::take(&mut pending_send_dx);
+                            let sdy = std::mem::take(&mut pending_send_dy);
+                            last_send_at = now;
+                            let flush_a = sm.on_local_mouse_move(0, 0, sdx, sdy, now);
+                            execute_actions(flush_a, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
+                        } else {
+                            pending_send_dx = 0;
+                            pending_send_dy = 0;
+                        }
                         let actions = sm.on_local_mouse_wheel(axis, delta);
-                        execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram);
+                        execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
                     }
                     Win32Event::LocalKey { scancode, vk_code, flags, pressed } => {
                         let actions = sm.on_local_key(scancode, vk_code, flags, pressed);
-                        execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram);
+                        execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
                     }
                     Win32Event::EmergencyFailsafe => {
                         warn!("Emergency failsafe hotkey triggered (Ctrl+Alt+Pause)");
+                        pending_send_dx = 0;
+                        pending_send_dy = 0;
                         let actions = sm.on_emergency_failsafe(now);
-                        execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram);
+                        execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
                         push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
                     }
                     Win32Event::HotkeySwitchLocal => {
+                        pending_send_dx = 0;
+                        pending_send_dy = 0;
                         let actions = sm.on_hotkey_switch_local(now);
-                        if execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram) {
+                        if execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram) {
                             push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
                         }
                     }
                     Win32Event::HotkeySwitchPeer(idx) => {
                         if let Some(&pid) = peer_order.get(idx).or_else(|| peer_order.first()) {
                             let actions = sm.on_hotkey_switch_to_peer(pid, now);
-                            if execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram) {
+                            if execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram) {
                                 push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
                             }
                         }
@@ -503,8 +575,10 @@ async fn run_coordinator(
                     }
                     Win32Event::PowerSuspend => {
                         warn!("System entering standby — releasing active KVM inputs");
+                        pending_send_dx = 0;
+                        pending_send_dy = 0;
                         let actions = sm.on_power_suspend(now);
-                        execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram);
+                        execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
                         push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
                     }
                     Win32Event::PowerResume => {
@@ -534,6 +608,8 @@ async fn run_coordinator(
                     }
                     Win32Event::EdgeFilesTransferred { edge, normalized_pos, paths, switch_to_peer } => {
                         sm.set_drag_cushion_active(false);
+                        pending_send_dx = 0;
+                        pending_send_dy = 0;
                         if remote_strip_shown {
                             remote_strip_shown = false;
                             win32_cmds.send(Win32Command::SetDropStripVisible(false));
@@ -577,7 +653,7 @@ async fn run_coordinator(
                                             }
                                             KvmState::Sending { .. } => Vec::new(),
                                         };
-                                        if execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram) {
+                                        if execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram) {
                                             push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
                                         }
                                     }
@@ -604,7 +680,7 @@ async fn run_coordinator(
                         push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
                         if should_exit {
                             let actions = sm.on_emergency_failsafe(now);
-                            execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram);
+                            execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
                             let _ = net.commands.send(NetCommand::Shutdown).await;
                             break;
                         }
@@ -683,7 +759,26 @@ async fn run_coordinator(
             LoopTick::Net(net_ev) => {
                 let now = Instant::now();
                 match net_ev {
-                    NetEvent::MouseMoveDelta { peer_id, session_epoch, dx, dy } => {
+                    NetEvent::MouseMoveDelta { peer_id, session_epoch, mut dx, mut dy } => {
+                        // Drain any burst-queued MouseMoveDeltas from Wi-Fi into one clean sub-pixel move!
+                        while let Ok(next) = net.events.try_recv() {
+                            match next {
+                                NetEvent::MouseMoveDelta {
+                                    peer_id: np,
+                                    session_epoch: ne,
+                                    dx: ndx,
+                                    dy: ndy,
+                                } if np == peer_id && ne == session_epoch => {
+                                    dx = dx.saturating_add(ndx);
+                                    dy = dy.saturating_add(ndy);
+                                }
+                                other => {
+                                    deferred_net = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+
                         // Enable bidirectional OLE edge drag strip while remote LMB is dragging files on this Receiving PC.
                         if remote_lmb_down
                             && !remote_strip_shown
@@ -699,9 +794,24 @@ async fn run_coordinator(
                                 win32_cmds.send(Win32Command::SetDropStripVisible(true));
                             }
                         }
-                        let (cx, cy) = win32_cmds.query_cursor_pos();
-                        let actions = sm.on_remote_mouse_delta(peer_id, session_epoch, dx, dy, cx, cy, now);
-                        let changed = execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram);
+
+                        // Resync virtual cursor ONLY after an idle pause (>= 250 ms) so we never
+                        // race with in-flight SendInput updates mid-swipe, while still adapting if
+                        // the user touched the client laptop's local touchpad.
+                        if now.saturating_duration_since(last_remote_move_at) >= Duration::from_millis(250) {
+                            let (cx, cy) = win32_cmds.query_cursor_pos();
+                            sm.sync_remote_cursor_if_drifted(cx, cy);
+                        }
+                        last_remote_move_at = now;
+
+                        let actions = if remote_relative_fallback {
+                            let (cx, cy) = win32_cmds.query_cursor_pos();
+                            sm.on_remote_mouse_delta(peer_id, session_epoch, dx, dy, cx, cy, now)
+                        } else {
+                            let scale = (base_mouse_speed * config.productivity.mouse_sensitivity as f64).clamp(0.1, 4.0);
+                            sm.on_remote_mouse_delta_smooth(peer_id, session_epoch, dx, dy, scale, now)
+                        };
+                        let changed = execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
                         if changed {
                             if !matches!(sm.state(), KvmState::Receiving { .. }) && (remote_lmb_down || remote_strip_shown) {
                                 remote_lmb_down = false;
@@ -716,9 +826,13 @@ async fn run_coordinator(
                     NetEvent::ControlMessage { peer_id, msg } => {
                         let actions = match msg {
                             ControlMessage::Enter { session_epoch, entry_edge, normalized_pos } => {
+                                pending_send_dx = 0;
+                                pending_send_dy = 0;
                                 remote_lmb_down = false;
                                 remote_drag_travel = 0;
                                 remote_strip_shown = false;
+                                remote_relative_fallback = is_cursor_hidden_for_relative_mode();
+                                last_remote_move_at = now;
                                 sm.set_drag_cushion_active(false);
                                 win32_cmds.send(Win32Command::SetEdgeDropZone {
                                     enabled: config.productivity.edge_drag_drop,
@@ -733,8 +847,11 @@ async fn run_coordinator(
                                 Vec::new()
                             }
                             ControlMessage::Leave { session_epoch, exit_edge, normalized_pos } => {
+                                pending_send_dx = 0;
+                                pending_send_dy = 0;
                                 remote_lmb_down = false;
                                 remote_drag_travel = 0;
+                                remote_relative_fallback = false;
                                 if remote_strip_shown {
                                     remote_strip_shown = false;
                                     win32_cmds.send(Win32Command::SetDropStripVisible(false));
@@ -743,8 +860,11 @@ async fn run_coordinator(
                                 sm.on_remote_leave(peer_id, session_epoch, exit_edge, normalized_pos, now)
                             }
                             ControlMessage::ReleaseAll { session_epoch, reason } => {
+                                pending_send_dx = 0;
+                                pending_send_dy = 0;
                                 remote_lmb_down = false;
                                 remote_drag_travel = 0;
+                                remote_relative_fallback = false;
                                 if remote_strip_shown {
                                     remote_strip_shown = false;
                                     win32_cmds.send(Win32Command::SetDropStripVisible(false));
@@ -796,13 +916,13 @@ async fn run_coordinator(
                                     QuickControlCommand::LockScreen => {
                                         info!("Remote LockScreen command received from {peer_id:?}");
                                         let a = sm.on_power_suspend(now);
-                                        execute_actions(a, &win32_cmds, &net.commands, &fast_dgram);
+                                        execute_actions(a, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
                                         win32_cmds.send(Win32Command::LockWorkstation);
                                     }
                                     QuickControlCommand::Sleep => {
                                         info!("Remote Sleep command received from {peer_id:?}");
                                         let a = sm.on_power_suspend(now);
-                                        execute_actions(a, &win32_cmds, &net.commands, &fast_dgram);
+                                        execute_actions(a, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
                                         win32_cmds.send(Win32Command::SleepWorkstation);
                                     }
                                     QuickControlCommand::MediaKey { vk_code } => {
@@ -813,7 +933,7 @@ async fn run_coordinator(
                             }
                             _ => Vec::new(),
                         };
-                        if execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram) {
+                        if execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram) {
                             push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
                         }
                     }
@@ -943,8 +1063,11 @@ async fn run_coordinator(
                                 rtt_ms: None,
                             },
                         );
+                        let addr_str = addr.to_string();
                         if config.find_peer_by_fingerprint(&fingerprint).is_none() {
-                            config.upsert_trusted_peer(peer_id, hostname, fingerprint, edge, None);
+                            config.upsert_trusted_peer(peer_id, hostname, fingerprint, edge, Some(addr_str));
+                            let _ = config.save(&config_path);
+                        } else if config.set_peer_last_addr(peer_id, addr_str) {
                             let _ = config.save(&config_path);
                         }
                         if let IpAddr::V4(ipv4) = addr.ip() {
@@ -959,12 +1082,14 @@ async fn run_coordinator(
                             });
                         }
                         let actions = sm.set_peer_connected(peer_id, true, now);
-                        execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram);
+                        execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
                         sync_edge_drop_zone(&win32_cmds, &config, &sm, &peer_order);
                         push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
                     }
                     NetEvent::PeerDisconnected { peer_id, reason } => {
                         warn!("Peer disconnected ({peer_id:?}): {reason}");
+                        pending_send_dx = 0;
+                        pending_send_dy = 0;
                         remote_lmb_down = false;
                         remote_drag_travel = 0;
                         if remote_strip_shown {
@@ -977,7 +1102,7 @@ async fn run_coordinator(
                             info.rtt_ms = None;
                         }
                         let actions = sm.on_peer_disconnected(peer_id, now);
-                        execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram);
+                        execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
                         sync_edge_drop_zone(&win32_cmds, &config, &sm, &peer_order);
                         push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
                     }
@@ -985,7 +1110,7 @@ async fn run_coordinator(
                         info!("Paired successfully with {hostname} ({addr})");
                         active_pairing_pin = None;
                         let default_edge = if peer_order.is_empty() { Edge::Right } else { Edge::Left };
-                        config.upsert_trusted_peer(peer_id, hostname.clone(), fingerprint, default_edge, None);
+                        config.upsert_trusted_peer(peer_id, hostname.clone(), fingerprint, default_edge, Some(addr.to_string()));
                         if let Err(e) = config.save(&config_path) {
                             error!("Failed to save config after pairing: {e}");
                         }
@@ -1027,8 +1152,18 @@ async fn run_coordinator(
 
             LoopTick::Watchdog => {
                 let now = Instant::now();
+                // Consult real unstarvable socket-level atomic liveness BEFORE firing watchdog.
+                if let Some(active_peer) = sm.active_peer() {
+                    if let Some(elapsed_ms) = liveness.millis_since_last_rx(active_peer) {
+                        if elapsed_ms <= config.watchdog.heartbeat_timeout_ms {
+                            sm.on_peer_activity(active_peer, now);
+                        }
+                    }
+                }
                 let actions = sm.on_watchdog_tick(now);
                 if !actions.is_empty() {
+                    pending_send_dx = 0;
+                    pending_send_dy = 0;
                     remote_lmb_down = false;
                     remote_drag_travel = 0;
                     if remote_strip_shown {
@@ -1037,12 +1172,17 @@ async fn run_coordinator(
                     }
                     sm.set_drag_cushion_active(false);
                     warn!("Watchdog timeout (> {} ms) — failsafe release executed", config.watchdog.heartbeat_timeout_ms);
-                    execute_actions(actions, &win32_cmds, &net.commands, &fast_dgram);
+                    execute_actions(actions, sm.topology(), &win32_cmds, &net.commands, &fast_dgram);
                     push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
                 }
             }
 
             LoopTick::Fullscreen => {
+                if matches!(sm.state(), KvmState::Receiving { .. }) {
+                    remote_relative_fallback = is_cursor_hidden_for_relative_mode();
+                } else {
+                    remote_relative_fallback = false;
+                }
                 let want_lock = if config.productivity.auto_lock_fullscreen
                     && matches!(sm.state(), KvmState::Local)
                 {
@@ -1062,7 +1202,10 @@ async fn run_coordinator(
                         active_pairing_pin = None;
                     }
                 }
-                push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
+                // Avoid periodic Explorer tray IPC while actively controlling a remote PC.
+                if matches!(sm.state(), KvmState::Local) {
+                    push_tray_snapshot(&win32_cmds, &config, &sm, &peer_order, &peer_info, &active_pairing_pin, &discovered_pairing_addr);
+                }
             }
         }
     }
@@ -1089,6 +1232,7 @@ fn sync_edge_drop_zone(
 
 fn execute_actions(
     actions: Vec<KvmAction>,
+    topology: &zapmouse_protocol::ScreenTopology,
     win32_cmds: &Win32CommandSender,
     net_cmds: &mpsc::Sender<NetCommand>,
     fast_dgram: &FastDatagramTx,
@@ -1099,13 +1243,19 @@ fn execute_actions(
             KvmAction::SetAtomicMode(mode) => {
                 win32_cmds.set_mode_immediate(mode);
             }
-            // Direct thread-safe Win32 SendInput / SetCursorPos removes the PostMessageW -> GetMessageW
-            // message-queue detour on every mouse move / click / keystroke for maximum cursor fluidity!
-            KvmAction::ParkLocalCursor { x, y } | KvmAction::UnparkLocalCursor { x, y } => {
-                set_cursor_pos(x, y);
+            KvmAction::ParkLocalCursor { x, y } => {
+                win32_cmds.disarm_unpark_guard();
+                set_cursor_pos_verified(topology, x, y, false);
+            }
+            KvmAction::UnparkLocalCursor { x, y } => {
+                win32_cmds.arm_unpark_guard(topology.park_position(), (x, y));
+                set_cursor_pos_verified(topology, x, y, true);
             }
             KvmAction::InjectMouseDelta { dx, dy } => {
                 inject_mouse_delta(dx, dy);
+            }
+            KvmAction::MoveCursorAbsolute { x, y } => {
+                inject_mouse_absolute_virtual(topology, x, y);
             }
             KvmAction::InjectMouseButton { button, pressed } => {
                 inject_mouse_button(button, pressed);
@@ -1168,12 +1318,12 @@ fn handle_tray_action(
         TrayMenuAction::SwitchToPeer => {
             if let Some(&pid) = peer_order.first() {
                 let actions = sm.on_hotkey_switch_to_peer(pid, now);
-                execute_actions(actions, win32_cmds, net_cmds, fast_dgram);
+                execute_actions(actions, sm.topology(), win32_cmds, net_cmds, fast_dgram);
             }
         }
         TrayMenuAction::SwitchToLocal => {
             let actions = sm.on_hotkey_switch_local(now);
-            execute_actions(actions, win32_cmds, net_cmds, fast_dgram);
+            execute_actions(actions, sm.topology(), win32_cmds, net_cmds, fast_dgram);
         }
         TrayMenuAction::ToggleLock => {
             sm.toggle_locked_local();
@@ -1212,7 +1362,7 @@ fn handle_tray_action(
         }
         TrayMenuAction::QuickLockBoth => {
             let actions = sm.on_power_suspend(now);
-            execute_actions(actions, win32_cmds, net_cmds, fast_dgram);
+            execute_actions(actions, sm.topology(), win32_cmds, net_cmds, fast_dgram);
             for &pid in sm.connected_peers() {
                 let _ = net_cmds.try_send(NetCommand::SendControl {
                     peer_id: pid,
@@ -1235,7 +1385,7 @@ fn handle_tray_action(
         }
         TrayMenuAction::QuickSleepBoth => {
             let actions = sm.on_power_suspend(now);
-            execute_actions(actions, win32_cmds, net_cmds, fast_dgram);
+            execute_actions(actions, sm.topology(), win32_cmds, net_cmds, fast_dgram);
             for &pid in sm.connected_peers() {
                 let _ = net_cmds.try_send(NetCommand::SendControl {
                     peer_id: pid,

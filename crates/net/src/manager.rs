@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -204,10 +205,51 @@ impl FastDatagramTx {
     }
 }
 
+/// Lock-free atomic timestamp map updated directly inside QUIC socket readers on EVERY received
+/// packet (Ping, Pong, MouseMoveDelta, ControlMessage) so watchdog checks can never be starved.
+#[derive(Clone)]
+pub struct PeerLiveness {
+    epoch: Instant,
+    last_rx_ms: Arc<RwLock<HashMap<PeerId, Arc<AtomicU64>>>>,
+}
+
+impl PeerLiveness {
+    fn new(epoch: Instant) -> Self {
+        Self {
+            epoch,
+            last_rx_ms: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn register(&self, peer_id: PeerId) -> Arc<AtomicU64> {
+        let now = self.now_ms();
+        if let Ok(mut guard) = self.last_rx_ms.write() {
+            let entry = guard
+                .entry(peer_id)
+                .or_insert_with(|| Arc::new(AtomicU64::new(now)));
+            entry.store(now, Ordering::Release);
+            return Arc::clone(entry);
+        }
+        Arc::new(AtomicU64::new(now))
+    }
+
+    pub fn millis_since_last_rx(&self, peer_id: PeerId) -> Option<u64> {
+        let guard = self.last_rx_ms.read().ok()?;
+        let atom = guard.get(&peer_id)?;
+        let last = atom.load(Ordering::Acquire);
+        Some(self.now_ms().saturating_sub(last))
+    }
+}
+
 pub struct NetworkHandle {
     pub commands: mpsc::Sender<NetCommand>,
     pub events: mpsc::Receiver<NetEvent>,
     pub fast_datagram: FastDatagramTx,
+    pub liveness: PeerLiveness,
 }
 
 pub fn start_network(cfg: NetworkConfig) -> Result<NetworkHandle, NetError> {
@@ -237,6 +279,8 @@ pub fn start_network(cfg: NetworkConfig) -> Result<NetworkHandle, NetError> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<NetCommand>(4096);
     let (event_tx, event_rx) = mpsc::channel::<NetEvent>(4096);
     let fast_datagram = FastDatagramTx::default();
+    let clock_epoch = Instant::now();
+    let liveness = PeerLiveness::new(clock_epoch);
 
     tokio::spawn(run_network_supervisor(
         cfg,
@@ -244,12 +288,15 @@ pub fn start_network(cfg: NetworkConfig) -> Result<NetworkHandle, NetError> {
         cmd_rx,
         event_tx,
         fast_datagram.clone(),
+        liveness.clone(),
+        clock_epoch,
     ));
 
     Ok(NetworkHandle {
         commands: cmd_tx,
         events: event_rx,
         fast_datagram,
+        liveness,
     })
 }
 
@@ -260,12 +307,17 @@ struct SharedNetState {
     trust: TrustStore,
     topology: RwLock<ScreenTopology>,
     drop_directory: RwLock<PathBuf>,
+    liveness: PeerLiveness,
     clock_epoch: Instant,
 }
 
 impl SharedNetState {
     fn now_us(&self) -> u64 {
         self.clock_epoch.elapsed().as_micros() as u64
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock_epoch.elapsed().as_millis() as u64
     }
 }
 
@@ -292,6 +344,8 @@ async fn run_network_supervisor(
     mut cmd_rx: mpsc::Receiver<NetCommand>,
     event_tx: mpsc::Sender<NetEvent>,
     fast_datagram: FastDatagramTx,
+    liveness: PeerLiveness,
+    clock_epoch: Instant,
 ) {
     info!(
         "QUIC server listening on UDP :{} (fingerprint {})",
@@ -306,7 +360,8 @@ async fn run_network_supervisor(
         trust: cfg.trust.clone(),
         topology: RwLock::new(cfg.initial_topology.clone()),
         drop_directory: RwLock::new(cfg.drop_directory.clone()),
-        clock_epoch: Instant::now(),
+        liveness,
+        clock_epoch,
     });
 
     let burst_notify = Arc::new(Notify::new());
@@ -334,6 +389,22 @@ async fn run_network_supervisor(
     let mut pairing_hosts: HashMap<PeerId, SocketAddr> = HashMap::new();
     let mut dial_in_flight: HashMap<SocketAddr, Instant> = HashMap::new();
     let mut pending_join_pin: Option<String> = None;
+
+    // Immediately attempt reconnecting to previously known trusted peers right at startup!
+    for (&peer_id, &addr) in &known_addrs {
+        if shared.local_node_id > peer_id || static_peer_ids.contains(&peer_id) {
+            if can_dial(&mut dial_in_flight, addr) {
+                spawn_client_dial(
+                    endpoint.clone(),
+                    addr,
+                    None,
+                    Arc::clone(&shared),
+                    event_tx.clone(),
+                    internal_tx.clone(),
+                );
+            }
+        }
+    }
 
     let mut reconnect_tick = tokio::time::interval(Duration::from_secs(2));
     reconnect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1007,11 +1078,12 @@ async fn promote_active_session(
 ) {
     let addr = conn.remote_address();
     let stable_id = conn.stable_id();
+    let rx_stamp = shared.liveness.register(peer_id);
     let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(1024);
     let (datagram_tx, mut datagram_rx) = mpsc::channel::<DatagramPacket>(2048);
 
     let channel = PeerChannel {
-        control_tx,
+        control_tx: control_tx.clone(),
         datagram_tx,
         connection: conn.clone(),
     };
@@ -1043,12 +1115,15 @@ async fn promote_active_session(
         }
     });
 
-    // 2) Reliable Control/Input Reader
+    // 2) Reliable Control/Input Reader (also updates atomic rx_stamp directly!)
     let ev_ctrl = event_tx.clone();
+    let rx_stamp_ctrl = Arc::clone(&rx_stamp);
+    let shared_ctrl = Arc::clone(&shared);
     let ctrl_reader = tokio::spawn(async move {
         loop {
             match read_control_message(&mut control_recv).await {
                 Ok(msg) => {
+                    rx_stamp_ctrl.store(shared_ctrl.now_ms(), Ordering::Release);
                     let _ = ev_ctrl.try_send(NetEvent::ControlMessage { peer_id, msg });
                 }
                 Err(_) => break,
@@ -1111,12 +1186,14 @@ async fn promote_active_session(
         }
     });
 
-    // 4) Unreliable QUIC Datagram Reader (instant Pong reply + mouse delta dispatch)
+    // 4) Unreliable QUIC Datagram Reader (instant Pong reply + unstarvable atomic liveness + mouse delta dispatch)
     let conn_dgram_rx = conn.clone();
     let ev_dgram = event_tx.clone();
     let shared_rx = Arc::clone(&shared);
+    let rx_stamp_dgram = Arc::clone(&rx_stamp);
     let dgram_reader = tokio::spawn(async move {
         while let Ok(raw) = conn_dgram_rx.read_datagram().await {
+            rx_stamp_dgram.store(shared_rx.now_ms(), Ordering::Release);
             if let Ok(pkt) = decode_datagram(&raw) {
                 match pkt {
                     DatagramPacket::MouseMoveDelta {
@@ -1133,13 +1210,13 @@ async fn promote_active_session(
                         });
                     }
                     DatagramPacket::Ping { seq, sent_at_us } => {
-                        // Reply immediately on the QUIC socket for accurate RTT & zero watchdog jitter.
                         let pong = DatagramPacket::Pong {
                             seq,
                             echo_sent_at_us: sent_at_us,
                         };
-                        if let Ok(bytes) = encode_datagram(&pong) {
-                            let _ = conn_dgram_rx.send_datagram(bytes.into());
+                        let mut buf = [0u8; 32];
+                        if let Ok(slice) = encode_datagram_into(&pong, &mut buf) {
+                            let _ = conn_dgram_rx.send_datagram(slice.to_vec().into());
                         }
                         let _ = ev_dgram.try_send(NetEvent::PeerActivity { peer_id });
                     }
@@ -1154,24 +1231,34 @@ async fn promote_active_session(
         }
     });
 
-    // 5) Periodic Datagram Ping (every 30 ms -> ~400 B/s) keeps live RTT fresh and drives the <= 150 ms watchdog.
+    // 5) Periodic Ping (every 40 ms datagram + every 240 ms reliable Stream 0 fallback) keeps live RTT
+    //    fresh and prevents transient Wi-Fi UDP packet drops from ever tripping false watchdog kicks.
     let conn_ping = conn.clone();
     let shared_ping = Arc::clone(&shared);
+    let ctrl_ping_tx = control_tx.clone();
     let ping_task = tokio::spawn(async move {
         let mut seq: u32 = 0;
-        let mut ticker = tokio::time::interval(Duration::from_millis(30));
+        let mut ticker = tokio::time::interval(Duration::from_millis(40));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
             seq = seq.wrapping_add(1);
+            let now_us = shared_ping.now_us();
             let ping = DatagramPacket::Ping {
                 seq,
-                sent_at_us: shared_ping.now_us(),
+                sent_at_us: now_us,
             };
-            if let Ok(bytes) = encode_datagram(&ping) {
-                if conn_ping.send_datagram(bytes.into()).is_err() {
+            let mut buf = [0u8; 32];
+            if let Ok(slice) = encode_datagram_into(&ping, &mut buf) {
+                if conn_ping.send_datagram(slice.to_vec().into()).is_err() {
                     break;
                 }
+            }
+            if seq % 6 == 0 {
+                let _ = ctrl_ping_tx.try_send(ControlMessage::Heartbeat {
+                    seq,
+                    sent_at_us: now_us,
+                });
             }
         }
     });

@@ -16,7 +16,8 @@ pub use engine::{Win32Command, Win32CommandSender, Win32Engine, Win32Error, Win3
 pub use fullscreen::is_fullscreen_or_gaming_active;
 pub use hotkeys::{HotkeyBinding, LocalHotkeyAction, LocalHotkeyTracker};
 pub use inject::{
-    ZAPMOUSE_INJECT_TAG, get_cursor_pos, inject_key, inject_mouse_button, inject_mouse_delta,
-    inject_mouse_wheel, release_inputs, set_cursor_pos,
+    ZAPMOUSE_INJECT_TAG, get_cursor_pos, inject_key, inject_mouse_absolute_virtual,
+    inject_mouse_button, inject_mouse_delta, inject_mouse_wheel, is_cursor_hidden_for_relative_mode,
+    query_windows_mouse_speed_factor, release_inputs, set_cursor_pos, set_cursor_pos_verified,
 };
 pub use tray::{TrayMenuAction, TrayStatusSnapshot, TrayVisualState};
